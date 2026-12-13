@@ -1,0 +1,39 @@
+name: Android test APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Mako and apply the Android patch
+        run: |
+          url=https://github.com/makoclient/makoclient
+          git clone --depth 1 --branch v0.1.29 "$url" mako || git clone --depth 1 "$url" mako
+          patch -d mako -p1 < mako-android.patch
+
+      - name: Build the APK
+        working-directory: mako
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+          CARGO_PROFILE_DEV_DEBUG: "false"
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$bin:$PATH"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$bin/llvm-ar"
+          export RANLIB_aarch64_linux_android="$bin/llvm-ranlib"
+          rustup target add aarch64-linux-android
+          cargo install cargo-apk --version 0.10.0 --locked
+          cargo apk build -p mako-client --lib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mako-android-apk
+          path: mako/target/debug/apk/*.apk
+          if-no-files-found: error
+          
