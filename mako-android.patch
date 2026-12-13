@@ -1,0 +1,637 @@
+diff -ruN a/crates/mako-client/Cargo.toml b/crates/mako-client/Cargo.toml
+--- a/crates/mako-client/Cargo.toml	2026-12-13 01:54:51.898335356 +0000
++++ b/crates/mako-client/Cargo.toml	2026-12-13 01:55:22.056521215 +0000
+@@ -50,8 +50,16 @@
+ socket2 = "0.6"
+ wgpu.workspace = true
+ winit.workspace = true
++
++[target.'cfg(not(target_os = "android"))'.dependencies]
+ arboard.workspace = true
+ 
++[target.'cfg(target_os = "android")'.dependencies]
++android_logger = "0.15"
++# Built from source because the Android NDK has no OpenSSL.
++openssl = { version = "0.10", features = ["vendored"] }
++winit = { workspace = true, features = ["android-native-activity"] }
++
+ [target.'cfg(target_os = "linux")'.dependencies]
+ arboard = { workspace = true, features = ["wayland-data-control"] }
+ 
+@@ -60,8 +68,41 @@
+ frame-log = []
+ tracy = ["profiling/profile-with-tracy"]
+ 
+-[lints]
+-workspace = true
++# `forbid` cannot be relaxed for the one Android entry point, so this crate uses `deny`.
++[lints.rust]
++unsafe_code = "deny"
++
++[lints.clippy]
++unwrap_used = "warn"
++expect_used = "warn"
++
++[lib]
++path = "src/main.rs"
++crate-type = ["cdylib"]
++
++[[bin]]
++name = "mako-client"
++path = "src/main.rs"
++
++[package.metadata.android]
++package = "dev.unofficial.mako"
++apk_name = "mako-android"
++build_targets = ["aarch64-linux-android"]
++
++[package.metadata.android.sdk]
++min_sdk_version = 26
++target_sdk_version = 34
++
++[package.metadata.android.application]
++label = "Mako (unofficial)"
++theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
++
++[package.metadata.android.application.activity]
++orientation = "sensorLandscape"
++config_changes = "orientation|keyboardHidden|screenSize|screenLayout"
++
++[[package.metadata.android.uses_permission]]
++name = "android.permission.INTERNET"
+ 
+ [dev-dependencies]
+ tempfile = "3"
+diff -ruN a/crates/mako-client/src/app/android_touch.rs b/crates/mako-client/src/app/android_touch.rs
+--- a/crates/mako-client/src/app/android_touch.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/crates/mako-client/src/app/android_touch.rs	2026-12-13 01:55:22.042941240 +0000
+@@ -0,0 +1,302 @@
++//! On-screen touch controls for the unofficial Android port.
++//! All positions are in physical pixels.
++
++use std::collections::HashMap;
++
++use mako_render::{Ui, Weight, rgba};
++use winit::dpi::PhysicalPosition;
++use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
++use winit::event_loop::ActiveEventLoop;
++use winit::keyboard::KeyCode;
++use winit::window::WindowId;
++
++use super::{App, LookTrigger};
++use crate::hud::Screen;
++
++/// Extra camera speed, because a thumb swipe is much shorter than a mouse move.
++const LOOK_SPEED: f64 = 1.6;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Button {
++    Attack,
++    Use,
++    Jump,
++    Sneak,
++    Inventory,
++    Drop,
++    Pause,
++    Close,
++}
++
++#[derive(Clone, Copy)]
++enum Finger {
++    Stick { origin: (f64, f64) },
++    Look { last: (f64, f64) },
++    Held { button: Button, last: (f64, f64) },
++    Mouse,
++    Ignored,
++}
++
++#[derive(Default)]
++pub(super) struct TouchState {
++    fingers: HashMap<u64, Finger>,
++    /// Forward, back, left, right, sprint.
++    moving: [bool; 5],
++    sneaking: bool,
++}
++
++const MOVE_KEYS: [KeyCode; 5] = [
++    KeyCode::KeyW,
++    KeyCode::KeyS,
++    KeyCode::KeyA,
++    KeyCode::KeyD,
++    KeyCode::ControlLeft,
++];
++
++/// Button centre and radius for a screen of `w` by `h`.
++fn place(button: Button, w: f64, h: f64) -> (f64, f64, f64) {
++    let u = h / 10.0;
++    let r = 0.8 * u;
++    let (x, y) = match button {
++        Button::Jump => (w - 1.4 * u, h - 3.0 * u),
++        Button::Attack => (w - 3.4 * u, h - 3.8 * u),
++        Button::Use => (w - 1.4 * u, h - 5.2 * u),
++        Button::Sneak => (w - 3.4 * u, h - 1.6 * u),
++        Button::Inventory => (w - 1.4 * u, 1.2 * u),
++        Button::Drop => (w - 3.4 * u, 1.2 * u),
++        Button::Pause => (w / 2.0, 1.0 * u),
++        Button::Close => (w - 1.2 * u, 1.2 * u),
++    };
++    (x, y, r)
++}
++
++const PLAY_BUTTONS: [Button; 7] = [
++    Button::Attack,
++    Button::Use,
++    Button::Jump,
++    Button::Sneak,
++    Button::Inventory,
++    Button::Drop,
++    Button::Pause,
++];
++
++fn hit(button: Button, x: f64, y: f64, w: f64, h: f64) -> bool {
++    let (cx, cy, r) = place(button, w, h);
++    (x - cx).hypot(y - cy) <= r * 1.15
++}
++
++impl App {
++    fn touch_playing(&self) -> bool {
++        self.in_game && self.waiting_for_spawn.is_none() && self.game_focused()
++    }
++
++    fn touch_key(&mut self, code: KeyCode, pressed: bool) {
++        self.playing_bind(LookTrigger::Key(code), pressed, false, false);
++    }
++
++    /// Lets go of everything, for when a screen opens over the game.
++    fn touch_release_all(&mut self) {
++        let state = std::mem::take(&mut self.touch);
++        for (on, code) in state.moving.into_iter().zip(MOVE_KEYS) {
++            if on {
++                self.touch_key(code, false);
++            }
++        }
++        if state.sneaking {
++            self.touch_key(KeyCode::ShiftLeft, false);
++        }
++        for finger in state.fingers.into_values() {
++            if let Finger::Held { button, .. } = finger {
++                self.touch_button(button, false);
++            }
++        }
++    }
++
++    fn touch_button(&mut self, button: Button, pressed: bool) {
++        match button {
++            Button::Attack => {
++                self.playing_bind(LookTrigger::Mouse(MouseButton::Left), pressed, false, false);
++            }
++            Button::Use => {
++                self.playing_bind(LookTrigger::Mouse(MouseButton::Right), pressed, false, false);
++            }
++            Button::Jump => self.touch_key(KeyCode::Space, pressed),
++            Button::Drop => self.touch_key(KeyCode::KeyQ, pressed),
++            Button::Sneak => {
++                if pressed {
++                    self.touch.sneaking = !self.touch.sneaking;
++                    let on = self.touch.sneaking;
++                    self.touch_key(KeyCode::ShiftLeft, on);
++                }
++            }
++            Button::Inventory => {
++                if pressed {
++                    self.touch_release_all();
++                    self.touch_key(KeyCode::KeyE, true);
++                    self.touch_key(KeyCode::KeyE, false);
++                }
++            }
++            Button::Pause => {
++                if pressed {
++                    self.touch_release_all();
++                    self.open_screen(Screen::Paused);
++                }
++            }
++            Button::Close => {}
++        }
++    }
++
++    fn touch_stick(&mut self, origin: (f64, f64), at: (f64, f64), height: f64) {
++        let radius = height / 10.0 * 1.3;
++        let (dx, dy) = ((at.0 - origin.0) / radius, (at.1 - origin.1) / radius);
++        let dead = 0.35;
++        // W, S, A, D, then sprint when pushed well past the ring.
++        let wanted = [dy < -dead, dy > dead, dx < -dead, dx > dead, dy < -1.3];
++        for (i, code) in MOVE_KEYS.into_iter().enumerate() {
++            if wanted[i] != self.touch.moving[i] {
++                self.touch.moving[i] = wanted[i];
++                self.touch_key(code, wanted[i]);
++            }
++        }
++    }
++
++    fn touch_hotbar(&mut self, x: f64, y: f64, w: f64, h: f64) -> bool {
++        let Some(gfx) = &self.gfx else { return false };
++        let (width, height) = gfx.renderer.size();
++        let scale = f64::from(self.gui_scale(width, height));
++        let left = w / 2.0 - 91.0 * scale;
++        if y < h - 24.0 * scale || x < left || x >= left + 182.0 * scale {
++            return false;
++        }
++        let slot = (((x - left) / (20.2 * scale)) as u8).min(8);
++        self.select_slot(slot);
++        true
++    }
++
++    /// Menus and inventories take a finger as the left mouse button.
++    fn touch_as_mouse(&mut self, event_loop: &ActiveEventLoop, id: WindowId, touch: Touch) {
++        let device_id = touch.device_id;
++        let moved = WindowEvent::CursorMoved {
++            device_id,
++            position: PhysicalPosition::new(touch.location.x, touch.location.y),
++        };
++        let button = |state| WindowEvent::MouseInput {
++            device_id,
++            state,
++            button: MouseButton::Left,
++        };
++        winit::application::ApplicationHandler::window_event(self, event_loop, id, moved);
++        let state = match touch.phase {
++            TouchPhase::Started => ElementState::Pressed,
++            TouchPhase::Ended | TouchPhase::Cancelled => ElementState::Released,
++            TouchPhase::Moved => return,
++        };
++        winit::application::ApplicationHandler::window_event(self, event_loop, id, button(state));
++    }
++
++    pub(super) fn touch_event(
++        &mut self,
++        event_loop: &ActiveEventLoop,
++        window: WindowId,
++        touch: Touch,
++    ) {
++        let Some(gfx) = &self.gfx else { return };
++        let size = gfx.renderer.size();
++        let (w, h) = (f64::from(size.0), f64::from(size.1));
++        let (x, y) = (touch.location.x, touch.location.y);
++        let id = touch.id;
++        match touch.phase {
++            TouchPhase::Started => {
++                let finger = if self.touch_playing() {
++                    if let Some(button) = PLAY_BUTTONS.into_iter().find(|&b| hit(b, x, y, w, h)) {
++                        self.touch_button(button, true);
++                        // Inventory and pause open a screen, so this finger is done.
++                        if matches!(button, Button::Inventory | Button::Pause) {
++                            Finger::Ignored
++                        } else {
++                            Finger::Held { button, last: (x, y) }
++                        }
++                    } else if self.touch_hotbar(x, y, w, h) {
++                        Finger::Ignored
++                    } else if x < w * 0.4 && y > h * 0.25 {
++                        Finger::Stick { origin: (x, y) }
++                    } else {
++                        Finger::Look { last: (x, y) }
++                    }
++                } else if self.containers.is_open() && hit(Button::Close, x, y, w, h) {
++                    let packets = self.container_key(KeyCode::Escape, None, true, false);
++                    self.send_window_packets(packets);
++                    Finger::Ignored
++                } else {
++                    self.touch_release_all();
++                    self.touch_as_mouse(event_loop, window, touch);
++                    Finger::Mouse
++                };
++                self.touch.fingers.insert(id, finger);
++            }
++            TouchPhase::Moved => match self.touch.fingers.get(&id).copied() {
++                Some(Finger::Stick { origin }) if self.touch_playing() => {
++                    self.touch_stick(origin, (x, y), h);
++                }
++                Some(Finger::Look { last }) if self.touch_playing() => {
++                    self.mouse_motion(((x - last.0) * LOOK_SPEED, (y - last.1) * LOOK_SPEED));
++                    self.touch.fingers.insert(id, Finger::Look { last: (x, y) });
++                }
++                Some(Finger::Held { button, last }) if self.touch_playing() => {
++                    // Dragging on attack or use also turns the camera.
++                    if matches!(button, Button::Attack | Button::Use) {
++                        self.mouse_motion(((x - last.0) * LOOK_SPEED, (y - last.1) * LOOK_SPEED));
++                    }
++                    self.touch
++                        .fingers
++                        .insert(id, Finger::Held { button, last: (x, y) });
++                }
++                Some(Finger::Mouse) => self.touch_as_mouse(event_loop, window, touch),
++                _ => {}
++            },
++            TouchPhase::Ended | TouchPhase::Cancelled => match self.touch.fingers.remove(&id) {
++                Some(Finger::Stick { origin }) => self.touch_stick(origin, origin, h),
++                Some(Finger::Held { button, .. }) => self.touch_button(button, false),
++                Some(Finger::Mouse) => self.touch_as_mouse(event_loop, window, touch),
++                _ => {}
++            },
++        }
++    }
++}
++
++pub(super) fn draw(ui: &mut Ui, size: (u32, u32), playing: bool, inventory: bool) {
++    let (w, h) = (f64::from(size.0), f64::from(size.1));
++    let scale = f64::from(ui.scale());
++    let buttons: &[Button] = if playing {
++        &PLAY_BUTTONS
++    } else if inventory {
++        &[Button::Close]
++    } else {
++        return;
++    };
++    for &button in buttons {
++        let (cx, cy, r) = place(button, w, h);
++        let label = match button {
++            Button::Attack => "HIT",
++            Button::Use => "USE",
++            Button::Jump => "JUMP",
++            Button::Sneak => "SNEAK",
++            Button::Inventory => "INV",
++            Button::Drop => "DROP",
++            Button::Pause => "II",
++            Button::Close => "X",
++        };
++        let (x, y, r) = ((cx / scale) as f32, (cy / scale) as f32, (r / scale) as f32);
++        ui.rect(x - r, y - r, r * 2.0, r * 2.0, rgba(0x000000, 0.35), r);
++        let text = r * 0.45;
++        let half = label.len() as f32 * text * 0.3;
++        ui.text(
++            x - half,
++            y - text * 0.6,
++            label,
++            text,
++            Weight::SemiBold,
++            rgba(0xffffff, 0.9),
++        );
++    }
++}
+diff -ruN a/crates/mako-client/src/app.rs b/crates/mako-client/src/app.rs
+--- a/crates/mako-client/src/app.rs	2026-12-13 01:54:51.898779222 +0000
++++ b/crates/mako-client/src/app.rs	2026-12-13 01:55:22.054580580 +0000
+@@ -271,7 +271,12 @@
+ const OBJECT_CULL: f32 = 2.5;
+ const PAINTING_CULL: f32 = 3.5;
+ 
++#[cfg(target_os = "android")]
++mod android_touch;
++
+ pub struct App {
++    #[cfg(target_os = "android")]
++    touch: android_touch::TouchState,
+     options: Options,
+     gfx: Option<Gfx>,
+     world: World,
+@@ -1408,6 +1413,8 @@
+         mod_menu.set_importer(importer);
+         crate::startup::mark("importer started");
+         Self {
++            #[cfg(target_os = "android")]
++            touch: Default::default(),
+             options: options.clone(),
+             gfx: None,
+             world: World::new(),
+@@ -7841,6 +7848,12 @@
+     }
+ 
+     fn set_grab(&mut self, grab: bool) {
++        // A touch screen has no cursor to lock.
++        #[cfg(target_os = "android")]
++        if grab {
++            self.grabbed = true;
++            return;
++        }
+         if !grab {
+             self.cinematic_mouse = [0.0; 2];
+             self.mods.zoom.cancel();
+@@ -8888,6 +8901,16 @@
+             scale_for(width, height, self.game_options.gui_scale),
+         );
+         let health_preview = self.mod_menu.draw(ui, view, &self.mods, &frame);
++        #[cfg(target_os = "android")]
++        {
++            let playing = self.in_game
++                && self.hud.screen == Screen::Playing
++                && self.waiting_for_spawn.is_none()
++                && !self.containers.is_open()
++                && !self.mod_menu.is_open()
++                && !self.options_menu.is_open();
++            android_touch::draw(ui, (width, height), playing, self.containers.is_open());
++        }
+         if let Some(settings) = &self.options.benchmark {
+             let gui_scale = scale_for(width, height, self.game_options.gui_scale);
+             draw_quick_setup_overlay(ui, &self.font, settings, width as f32 / gui_scale);
+@@ -9329,6 +9352,15 @@
+         self.cosmetics_sync.finish();
+     }
+ 
++    #[cfg(target_os = "android")]
++    fn suspended(&mut self, _: &ActiveEventLoop) {
++        if self.gfx.is_some() {
++            self.close_world_save();
++            self.wait_for_saves();
++            std::process::exit(0);
++        }
++    }
++
+     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+         if self.gfx.is_some() {
+             return;
+@@ -9353,8 +9385,14 @@
+         }
+     }
+ 
+-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
++    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window: WindowId, event: WindowEvent) {
+         self.window_activity.event(&event);
++        #[cfg(target_os = "android")]
++        if let WindowEvent::Touch(touch) = event {
++            self.mark_input(Instant::now());
++            self.touch_event(event_loop, _window, touch);
++            return;
++        }
+         if self.quick_setup() {
+             match crate::benchmark::gate(&event) {
+                 crate::benchmark::Gate::Cancel => {
+diff -ruN a/crates/mako-client/src/clipboard.rs b/crates/mako-client/src/clipboard.rs
+--- a/crates/mako-client/src/clipboard.rs	2026-12-13 01:54:51.899312749 +0000
++++ b/crates/mako-client/src/clipboard.rs	2026-12-13 01:55:22.055708509 +0000
+@@ -1,9 +1,11 @@
+ use mako_inventory::text_edit::Clipboard;
+ 
++#[cfg(not(target_os = "android"))]
+ pub struct SystemClipboard {
+     inner: Option<arboard::Clipboard>,
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ impl SystemClipboard {
+     pub fn new() -> Self {
+         let inner = match arboard::Clipboard::new() {
+@@ -17,6 +19,7 @@
+     }
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ impl Clipboard for SystemClipboard {
+     fn get(&mut self) -> Option<String> {
+         self.inner.as_mut()?.get_text().ok()
+@@ -30,3 +33,23 @@
+         }
+     }
+ }
++
++// The clipboard crate has no Android support.
++#[cfg(target_os = "android")]
++pub struct SystemClipboard;
++
++#[cfg(target_os = "android")]
++impl SystemClipboard {
++    pub fn new() -> Self {
++        Self
++    }
++}
++
++#[cfg(target_os = "android")]
++impl Clipboard for SystemClipboard {
++    fn get(&mut self) -> Option<String> {
++        None
++    }
++
++    fn set(&mut self, _: &str) {}
++}
+diff -ruN a/crates/mako-client/src/game_options.rs b/crates/mako-client/src/game_options.rs
+--- a/crates/mako-client/src/game_options.rs	2026-12-13 01:54:51.899569057 +0000
++++ b/crates/mako-client/src/game_options.rs	2026-12-13 01:55:22.055482215 +0000
+@@ -448,7 +448,7 @@
+     fn default() -> Self {
+         Self {
+             fov: 70.0,
+-            render_distance: 12,
++            render_distance: if cfg!(target_os = "android") { 6 } else { 12 },
+             far_distance: 0,
+             exact_distance: DEFAULT_EXACT_DISTANCE,
+             far_detail: FarDetail::High,
+@@ -466,13 +466,21 @@
+             sensitivity: 0.5,
+             invert_mouse: false,
+             resource_packs: Vec::new(),
+-            fancy_graphics: true,
++            fancy_graphics: !cfg!(target_os = "android"),
+             smooth_lighting: SmoothLighting::Maximum,
+             view_bobbing: true,
+-            clouds: Clouds::Fancy,
+-            particles: Particles::All,
++            clouds: if cfg!(target_os = "android") {
++                Clouds::Off
++            } else {
++                Clouds::Fancy
++            },
++            particles: if cfg!(target_os = "android") {
++                Particles::Decreased
++            } else {
++                Particles::All
++            },
+             mipmap_levels: 4,
+-            entity_shadows: true,
++            entity_shadows: !cfg!(target_os = "android"),
+             animated_textures: true,
+             entity_distance: 0,
+             mesh_threads: 0,
+diff -ruN a/crates/mako-client/src/image_clipboard.rs b/crates/mako-client/src/image_clipboard.rs
+--- a/crates/mako-client/src/image_clipboard.rs	2026-12-13 01:54:51.899736178 +0000
++++ b/crates/mako-client/src/image_clipboard.rs	2026-12-13 01:55:22.056220657 +0000
+@@ -67,12 +67,18 @@
+     }
+ }
+ 
++#[cfg(target_os = "android")]
++fn system_sink() -> impl FnMut(&Screenshot) -> Result<(), String> + Send {
++    |_| Err("Copying images is not available on Android".into())
++}
++
+ fn expected_len(shot: &Screenshot) -> Option<usize> {
+     (shot.width as usize)
+         .checked_mul(shot.height as usize)?
+         .checked_mul(4)
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ fn short(error: &arboard::Error) -> String {
+     log::warn!("cannot copy the screenshot: {error}");
+     match error {
+@@ -82,6 +88,7 @@
+     }
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ fn system_sink() -> impl FnMut(&Screenshot) -> Result<(), String> + Send {
+     let mut clipboard: Option<arboard::Clipboard> = None;
+     move |shot| {
+diff -ruN a/crates/mako-client/src/main.rs b/crates/mako-client/src/main.rs
+--- a/crates/mako-client/src/main.rs	2026-12-13 01:54:51.899938926 +0000
++++ b/crates/mako-client/src/main.rs	2026-12-13 01:55:22.055004883 +0000
+@@ -186,6 +186,61 @@
+ 
+ const OFFLINE_ALLOWED: bool = cfg!(any(debug_assertions, feature = "dev"));
+ 
++/// Entry point of the unofficial Android test build.
++///
++/// It opens a local singleplayer world with placeholder textures. Like upstream's own
++/// development builds, it has no account, so it only runs with debug assertions on.
++#[cfg(target_os = "android")]
++#[allow(unsafe_code)]
++#[unsafe(no_mangle)]
++fn android_main(android: winit::platform::android::activity::AndroidApp) {
++    use winit::platform::android::EventLoopBuilderExtAndroid;
++
++    android_logger::init_once(
++        android_logger::Config::default()
++            .with_tag("mako")
++            .with_max_level(log::LevelFilter::Info),
++    );
++    if !OFFLINE_ALLOWED {
++        log::error!("this build has no sign-in yet, so it only runs as a debug build");
++        return;
++    }
++    if let Some(dir) = android.internal_data_path() {
++        // SAFETY: nothing else is reading the environment yet; no thread has been started by us.
++        unsafe { std::env::set_var("HOME", dir) };
++    }
++    startup::begin();
++    let options = Options {
++        smoke: false,
++        checker: true,
++        vsync: true,
++        singleplayer: true,
++        connect: None,
++        name: "MakoDev".to_string(),
++        capture: None,
++        session: None,
++        benchmark: None,
++        backends: mako_render::backend_candidates(),
++        record_packets: false,
++    };
++    let event_loop = match EventLoop::builder().with_android_app(android).build() {
++        Ok(event_loop) => event_loop,
++        Err(error) => {
++            log::error!("cannot create the event loop: {error}");
++            return;
++        }
++    };
++    event_loop.set_control_flow(ControlFlow::Poll);
++    let mut app = App::new(options);
++    if let Err(error) = event_loop.run_app(&mut app) {
++        log::error!("event loop failed: {error}");
++    }
++    if let Err(error) = app.finish() {
++        log::error!("{error:#}");
++    }
++    std::process::exit(0);
++}
++
+ fn main() -> Result<()> {
+     startup::begin();
+     env_logger::Builder::from_env(
